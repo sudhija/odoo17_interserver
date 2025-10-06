@@ -19,11 +19,11 @@
                       <small class="text-danger" t-if="errors.get('name')"><t t-esc="errors.get('name')"/></small>
                     </div>
                     <div class="col-12">
-                      <input class="form-control" type="email" name="email" placeholder="Email" t-att-value="values.get('email','')" required="required"/>
+                      <input class="form-control" type="email" name="email" placeholder="Email" t-att-value="values.get('email','')" />
                       <small class="text-danger" t-if="errors.get('email')"><t t-esc="errors.get('email')"/></small>
                     </div>
                     <div class="col-12">
-                      <input class="form-control" type="text" name="phone" placeholder="Phone" t-att-value="values.get('phone','')" required="required" pattern="[0-9]{7,}" title="Enter valid phone number"/>
+                      <input class="form-control" type="text" name="phone" placeholder="Phone" t-att-value="values.get('phone','')" required="required" pattern="^[0-9]{10}$" title="Enter valid phone number"/>
                       <small class="text-danger" t-if="errors.get('phone')"><t t-esc="errors.get('phone')"/></small>
                     </div>
                     <div class="col-12">

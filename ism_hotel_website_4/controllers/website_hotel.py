@@ -151,13 +151,16 @@ class WebsiteIsmHotel(http.Controller):
             errors = {}
 
             # validations
-            if not post.get('name') or len(post.get('name').strip()) < 2:
-                errors['name'] = _('Please enter a valid full name.')
+            #if not post.get('name') or len(post.get('name').strip()) < 2:
+                        #    errors['name'] = _('Please enter a valid full name.')
+            name = post.get('name','').strip()
+            if not post.get('name') or not re.match(r'^[A-Za-z\s]+$', name): 
+                errors['name'] = _('Name should contain only letters and spaces.')
             email = post.get('email', '').strip()
-            if not email or not re.match(r"^[^@]+@[^@]+\.[^@]+$", email):
-                errors['email'] = _('Please enter a valid email address.')
+            #if not email or not re.match(r"^[^@]+@[^@]+\.[^@]+$", email):
+            #    errors['email'] = _('Please enter a valid email address.')
             phone = post.get('phone', '').strip()
-            if not phone.isdigit() or len(phone) < 7:
+            if not phone.isdigit() or len(phone) != 10:
                 errors['phone'] = _('Please enter a valid phone number.')
 
             partner = _get_partner_from_request(post)

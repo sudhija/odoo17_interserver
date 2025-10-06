@@ -1,6 +1,6 @@
 {
     'name': 'ISM hotel 4 website ',
-    'version': '17.0.1.0.1',
+    'version': '17.0.1.0',
     'summary': 'Website frontend for ISM Hotel with validations, categories, gallery, and payment methods display',
     'depends': ['website', 'portal', 'sale_management', 'account', 'ism_hotel', 'payment','website_sale'],
     'data': [
