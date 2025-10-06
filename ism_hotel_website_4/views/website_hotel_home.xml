@@ -52,7 +52,14 @@
                         <span class="badge bg-info ms-2"><t t-esc="card['room'].website_category_id.display_name"/></span>
                       </t>
                     </h5>
-                    <span class="badge bg-success">Available</span>
+                    <!--span class="badge bg-success">Available</span-->
+                                        <!-- Availability Badge -->
+                    <t t-if="card['available']">
+                      <span class="badge bg-success">Available</span>
+                    </t>
+                    <t t-else="">
+                      <span class="badge bg-danger">Unavailable</span>
+                    </t>
                   </div>
 
                   <div class="mb-2">
