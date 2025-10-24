@@ -1,0 +1,15 @@
+<odoo>
+  <data>
+
+    <record id="hotel_carousel_assets" model="ir.asset">
+      <field name="name">Hotel Carousel Assets</field>
+      <field name="bundle">website.assets_frontend</field>
+      <field name="path">/ism_hotel_website_4/static/src/js/hotel_carousel.js</field>
+      <field name="target">auto</field>
+    </record>
+
+  </data>
+</odoo>
+
+
+

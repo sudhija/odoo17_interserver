@@ -1,7 +1,13 @@
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
+import logging
 from datetime import timedelta, date as pydate
 
+_logger = logging.getLogger(__name__)
+
+# -------------------------------
+# Facilities, Room Images, Price Rules
+# -------------------------------
 class WebsiteFacility(models.Model):
     _name = "website.hotel.facility"
     _description = "Website Facility"
@@ -31,12 +37,20 @@ class WebsiteRoomPrice(models.Model):
             if rec.date_to < rec.date_from:
                 raise ValidationError(_("date_to must be on/after date_from."))
 
+
+# -------------------------------
+# Hotel Room
+# -------------------------------
 class HotelRoom(models.Model):
     _inherit = "hotel.room"
 
+    # Images
     cover_image = fields.Image(max_width=1920, max_height=1080)
-    facility_ids = fields.Many2many("website.hotel.facility", string="Facilities")
     gallery_image_ids = fields.One2many("website.hotel.room.image", "room_id", string="Gallery")
+
+    # Website-visible fields
+    description = fields.Text(string="Room Description")  # <-- Required for website template
+    facility_ids = fields.Many2many("website.hotel.facility", string="Facilities")
     base_price = fields.Float(default=0.0, help="Default nightly rate")
     tax_percent = fields.Float(default=12.0)
     price_rule_ids = fields.One2many("website.hotel.room.price", "room_id", string="Price Rules")
@@ -44,15 +58,18 @@ class HotelRoom(models.Model):
     is_published = fields.Boolean("Visible on Website", default=False)
     website_category_id = fields.Many2one("product.category", string="Website Category")
 
+    # Backward compatible for website templates that use `image_1920`
+    image_1920 = fields.Image(related="cover_image", string="Main Image (1920px)")
+
+    # -------------------------------
+    # Methods
+    # -------------------------------
     def is_available(self, checkin, checkout, guests=1):
         self.ensure_one()
-        # quick guards
         if not checkin or not checkout or checkin >= checkout:
             return False
-        # guest capacity check
         if self.max_guests and guests > self.max_guests:
             return False
-        # overlap check (hotel.book.history uses room_id, not room_ids)
         Booking = self.env["hotel.book.history"].sudo()
         overlapping = Booking.search([
             ("room_id", "=", self.id),
@@ -62,19 +79,25 @@ class HotelRoom(models.Model):
         ], limit=1)
         return not bool(overlapping)
 
+    @api.constrains('name')
+    def _check_unique_name(self):
+        for room in self:
+            if self.search_count([('name', '=', room.name)]) > 1:
+                raise ValidationError(
+                    f"A room with the name '{room.name}' already exists. Please choose a different name."
+                )
+
     def get_rate_for_dates(self, checkin, checkout):
-        """Accepts date/datetime/date-string; returns average nightly rate across nights."""
         self.ensure_one()
         Rule = self.env["website.hotel.room.price"].sudo()
 
-        # normalize to dates
         def _to_date(d):
             if isinstance(d, pydate):
                 return d
             return fields.Date.from_string(d)
+
         start = _to_date(checkin)
         end = _to_date(checkout)
-
         total = 0.0
         nights = 0
         d = start
@@ -84,15 +107,20 @@ class HotelRoom(models.Model):
                 ("date_from", "<=", d),
                 ("date_to", ">=", d)
             ], limit=1)
-            nightly = rule.price if rule else (self.base_price or (self.room_type and self.room_type.list_price) or 0.0)
+            nightly = rule.price if rule else self.base_price
             total += nightly
             nights += 1
             d = d + timedelta(days=1)
-        return (total / nights) if nights else (self.base_price or (self.room_type and self.room_type.list_price) or 0.0)
+        return (total / nights) if nights else self.base_price
 
+
+# -------------------------------
+# Hotel Booking
+# -------------------------------
 class HotelBooking(models.Model):
     _inherit = "hotel.book.history"
 
+    description = fields.Text(string="Room Description")  # Optional duplicate for booking record
     rate = fields.Float(string="Nightly Rate")
     discount_amount = fields.Float(default=0.0)
     guests = fields.Integer(default=2)
@@ -112,6 +140,36 @@ class HotelBooking(models.Model):
         ('cancelled', 'Cancelled'),
     ], default='draft')
 
+    _sql_constraints = [
+        ('unique_room_booking',
+         'unique(room_id, check_in, check_out)',
+         'A booking for this room and date range already exists!')
+    ]
+
+    payment_transaction_id = fields.Many2one('payment.transaction', string='Payment Transaction')
+    payment_status = fields.Selection([
+        ('pending', 'Pending'),
+        ('paid', 'Paid'),
+        ('failed', 'Failed'),
+        ('cancelled', 'Cancelled'),
+    ], default='pending', string='Payment Status')
+    payment_reference = fields.Char(string='Payment Reference')
+    payment_provider_id = fields.Many2one('payment.provider', string='Payment Provider')
+
+    @api.depends('check_in', 'check_out')
+    def _compute_nights(self):
+        for rec in self:
+            rec.nights = max(1, (rec.check_out - rec.check_in).days) if rec.check_in and rec.check_out else 0
+
+    @api.depends("nights", "rate", "discount_amount", "room_id")
+    def _compute_amounts(self):
+        for r in self:
+            subtotal = (r.nights or 0) * (r.rate or 0) - (r.discount_amount or 0)
+            r.amount_untaxed = max(subtotal, 0.0)
+            tax_percent = r.room_id.tax_percent if r.room_id else 0.0
+            r.tax_amount = r.amount_untaxed * tax_percent / 100.0
+            r.amount_total = r.amount_untaxed + r.tax_amount
+
     @api.constrains('check_in', 'check_out')
     def _check_dates(self):
         for rec in self:
@@ -121,29 +179,12 @@ class HotelBooking(models.Model):
                 if rec.check_out <= rec.check_in:
                     raise ValidationError(_("Check-out must be after check-in"))
 
-    @api.depends("nights", "rate", "discount_amount", "room_id")
-    def _compute_amounts(self):
-        for r in self:
-            subtotal = (r.nights or 0) * (r.rate or 0) - (r.discount_amount or 0)
-            r.amount_untaxed = max(subtotal, 0.0)
-            tax_percent = (r.room_id.tax_percent or 0.0) if r.room_id else 0.0
-            r.tax_amount = r.amount_untaxed * tax_percent / 100.0
-            r.amount_total = r.amount_untaxed + r.tax_amount
-
-    @api.depends('check_in', 'check_out')
-    def _compute_nights(self):
-        for rec in self:
-            if rec.check_in and rec.check_out:
-                rec.nights = max(1, (rec.check_out - rec.check_in).days)
-            else:
-                rec.nights = 0
-
     @api.constrains('guests', 'room_id')
     def _check_guest_capacity(self):
         for rec in self:
             if rec.room_id:
-                max_allowed = getattr(rec.room_id, 'max_allowed_person', None) or rec.room_id.max_guests
-                if rec.guests and max_allowed and rec.guests > max_allowed:
+                max_allowed = rec.room_id.max_guests
+                if rec.guests > max_allowed:
                     raise ValidationError(
                         _("Room %s allows a maximum of %s guests, but you selected %s.")
                         % (rec.room_id.name, max_allowed, rec.guests)

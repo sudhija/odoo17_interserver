@@ -1,10 +1,13 @@
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
 import logging
-
-_logger = logging.getLogger(__name__)
 from datetime import timedelta, date as pydate
 
+_logger = logging.getLogger(__name__)
+
+# -------------------------------
+# Facilities, Room Images, Price Rules
+# -------------------------------
 class WebsiteFacility(models.Model):
     _name = "website.hotel.facility"
     _description = "Website Facility"
@@ -34,12 +37,20 @@ class WebsiteRoomPrice(models.Model):
             if rec.date_to < rec.date_from:
                 raise ValidationError(_("date_to must be on/after date_from."))
 
+
+# -------------------------------
+# Hotel Room
+# -------------------------------
 class HotelRoom(models.Model):
     _inherit = "hotel.room"
 
+    # Images
     cover_image = fields.Image(max_width=1920, max_height=1080)
-    facility_ids = fields.Many2many("website.hotel.facility", string="Facilities")
     gallery_image_ids = fields.One2many("website.hotel.room.image", "room_id", string="Gallery")
+
+    # Website-visible fields
+    description = fields.Text(string="Room Description")  # <-- Required for website template
+    facility_ids = fields.Many2many("website.hotel.facility", string="Facilities")
     base_price = fields.Float(default=0.0, help="Default nightly rate")
     tax_percent = fields.Float(default=12.0)
     price_rule_ids = fields.One2many("website.hotel.room.price", "room_id", string="Price Rules")
@@ -47,15 +58,18 @@ class HotelRoom(models.Model):
     is_published = fields.Boolean("Visible on Website", default=False)
     website_category_id = fields.Many2one("product.category", string="Website Category")
 
+    # Backward compatible for website templates that use `image_1920`
+    image_1920 = fields.Image(related="cover_image", string="Main Image (1920px)")
+
+    # -------------------------------
+    # Methods
+    # -------------------------------
     def is_available(self, checkin, checkout, guests=1):
         self.ensure_one()
-        # quick guards
         if not checkin or not checkout or checkin >= checkout:
             return False
-        # guest capacity check
         if self.max_guests and guests > self.max_guests:
             return False
-        # overlap check (hotel.book.history uses room_id, not room_ids)
         Booking = self.env["hotel.book.history"].sudo()
         overlapping = Booking.search([
             ("room_id", "=", self.id),
@@ -65,19 +79,25 @@ class HotelRoom(models.Model):
         ], limit=1)
         return not bool(overlapping)
 
+    @api.constrains('name')
+    def _check_unique_name(self):
+        for room in self:
+            if self.search_count([('name', '=', room.name)]) > 1:
+                raise ValidationError(
+                    f"A room with the name '{room.name}' already exists. Please choose a different name."
+                )
+
     def get_rate_for_dates(self, checkin, checkout):
-        """Accepts date/datetime/date-string; returns average nightly rate across nights."""
         self.ensure_one()
         Rule = self.env["website.hotel.room.price"].sudo()
 
-        # normalize to dates
         def _to_date(d):
             if isinstance(d, pydate):
                 return d
             return fields.Date.from_string(d)
+
         start = _to_date(checkin)
         end = _to_date(checkout)
-
         total = 0.0
         nights = 0
         d = start
@@ -87,15 +107,20 @@ class HotelRoom(models.Model):
                 ("date_from", "<=", d),
                 ("date_to", ">=", d)
             ], limit=1)
-            nightly = rule.price if rule else (self.base_price or (self.room_type and self.room_type.list_price) or 0.0)
+            nightly = rule.price if rule else self.base_price
             total += nightly
             nights += 1
             d = d + timedelta(days=1)
-        return (total / nights) if nights else (self.base_price or (self.room_type and self.room_type.list_price) or 0.0)
+        return (total / nights) if nights else self.base_price
 
+
+# -------------------------------
+# Hotel Booking
+# -------------------------------
 class HotelBooking(models.Model):
     _inherit = "hotel.book.history"
 
+    description = fields.Text(string="Room Description")  # Optional duplicate for booking record
     rate = fields.Float(string="Nightly Rate")
     discount_amount = fields.Float(default=0.0)
     guests = fields.Integer(default=2)
@@ -114,8 +139,13 @@ class HotelBooking(models.Model):
         ('checked_out', 'Checked Out'),
         ('cancelled', 'Cancelled'),
     ], default='draft')
-    
-    # Payment related fields
+
+    _sql_constraints = [
+        ('unique_room_booking',
+         'unique(room_id, check_in, check_out)',
+         'A booking for this room and date range already exists!')
+    ]
+
     payment_transaction_id = fields.Many2one('payment.transaction', string='Payment Transaction')
     payment_status = fields.Selection([
         ('pending', 'Pending'),
@@ -126,6 +156,20 @@ class HotelBooking(models.Model):
     payment_reference = fields.Char(string='Payment Reference')
     payment_provider_id = fields.Many2one('payment.provider', string='Payment Provider')
 
+    @api.depends('check_in', 'check_out')
+    def _compute_nights(self):
+        for rec in self:
+            rec.nights = max(1, (rec.check_out - rec.check_in).days) if rec.check_in and rec.check_out else 0
+
+    @api.depends("nights", "rate", "discount_amount", "room_id")
+    def _compute_amounts(self):
+        for r in self:
+            subtotal = (r.nights or 0) * (r.rate or 0) - (r.discount_amount or 0)
+            r.amount_untaxed = max(subtotal, 0.0)
+            tax_percent = r.room_id.tax_percent if r.room_id else 0.0
+            r.tax_amount = r.amount_untaxed * tax_percent / 100.0
+            r.amount_total = r.amount_untaxed + r.tax_amount
+
     @api.constrains('check_in', 'check_out')
     def _check_dates(self):
         for rec in self:
@@ -135,29 +179,12 @@ class HotelBooking(models.Model):
                 if rec.check_out <= rec.check_in:
                     raise ValidationError(_("Check-out must be after check-in"))
 
-    @api.depends("nights", "rate", "discount_amount", "room_id")
-    def _compute_amounts(self):
-        for r in self:
-            subtotal = (r.nights or 0) * (r.rate or 0) - (r.discount_amount or 0)
-            r.amount_untaxed = max(subtotal, 0.0)
-            tax_percent = (r.room_id.tax_percent or 0.0) if r.room_id else 0.0
-            r.tax_amount = r.amount_untaxed * tax_percent / 100.0
-            r.amount_total = r.amount_untaxed + r.tax_amount
-
-    @api.depends('check_in', 'check_out')
-    def _compute_nights(self):
-        for rec in self:
-            if rec.check_in and rec.check_out:
-                rec.nights = max(1, (rec.check_out - rec.check_in).days)
-            else:
-                rec.nights = 0
-
     @api.constrains('guests', 'room_id')
     def _check_guest_capacity(self):
         for rec in self:
             if rec.room_id:
-                max_allowed = getattr(rec.room_id, 'max_allowed_person', None) or rec.room_id.max_guests
-                if rec.guests and max_allowed and rec.guests > max_allowed:
+                max_allowed = rec.room_id.max_guests
+                if rec.guests > max_allowed:
                     raise ValidationError(
                         _("Room %s allows a maximum of %s guests, but you selected %s.")
                         % (rec.room_id.name, max_allowed, rec.guests)
@@ -166,102 +193,3 @@ class HotelBooking(models.Model):
     def action_confirm(self):
         self.write({'state': 'booked'})
         return True
-
-
-class SaleOrderLine(models.Model):
-    _inherit = 'sale.order.line'
-
-    room_id = fields.Many2one('hotel.room', string='Room')
-    checkin = fields.Date('Check-in')
-    checkout = fields.Date('Check-out')
-    guests = fields.Integer('Guests')
-    special_requests = fields.Text('Special Requests')
-    is_hotel_booking = fields.Boolean('Is Hotel Booking', default=False)
-
-    @api.depends('product_uom_qty', 'discount', 'price_unit', 'tax_id', 'duration')
-    def _compute_amount(self):
-        """Override _compute_amount to preserve custom prices for hotel bookings"""
-        for line in self:
-            if line.is_hotel_booking:
-                # For hotel bookings, use standard Odoo computation without duration multiplier
-                # This bypasses the ism_hotel module's duration logic
-                tax_base_line_dict = line._convert_to_tax_base_line_dict()
-                # Don't multiply by duration for hotel bookings
-                tax_results = self.env['account.tax']._compute_taxes([tax_base_line_dict])
-                totals = list(tax_results['totals'].values())[0]
-                amount_untaxed = totals['amount_untaxed']
-                amount_tax = totals['amount_tax']
-
-                line.update({
-                    'price_subtotal': amount_untaxed,
-                    'price_tax': amount_tax,
-                    'price_total': amount_untaxed + amount_tax,
-                })
-                _logger.info('Preserved hotel booking price in _compute_amount: %s (subtotal: %s)', line.price_unit, amount_untaxed)
-            else:
-                # For regular lines, use the inherited method (which may include duration logic from ism_hotel)
-                super(SaleOrderLine, line)._compute_amount()
-
-    @api.onchange('product_id')
-    def product_id_change(self):
-        """Override product_id_change to preserve custom prices for hotel bookings"""
-        if self.is_hotel_booking:
-            # Don't recompute price for hotel bookings
-            _logger.info('Skipping product_id_change for hotel booking to preserve custom price: %s', self.price_unit)
-            return
-        else:
-            # For regular products, use standard behavior
-            super().product_id_change()
-
-    def write(self, vals):
-        """Override write to prevent price_unit changes for hotel bookings"""
-        if 'price_unit' in vals and self.is_hotel_booking:
-            # Don't allow price_unit changes for hotel bookings
-            _logger.info('Preventing price_unit change for hotel booking from %s to %s', self.price_unit, vals['price_unit'])
-            vals = vals.copy()
-            del vals['price_unit']
-        return super().write(vals)
-
-
-class SaleOrder(models.Model):
-    _inherit = 'sale.order'
-
-    def action_confirm(self):
-        res = super(SaleOrder, self).action_confirm()
-        Book = self.env['hotel.book.history'].sudo()
-        for order in self:
-            for line in order.order_line:
-                if line.room_id:
-                    existing = Book.search([
-                        ('partner_id', '=', order.partner_id.id),
-                        ('room_id', '=', line.room_id.id),
-                        ('check_in', '=', line.checkin),
-                        ('check_out', '=', line.checkout),
-                    ], limit=1)
-                    if existing:
-                        continue
-                    try:
-                        pricelist = order.pricelist_id or order.partner_id.property_product_pricelist
-                        vals = {
-                            'partner_id': order.partner_id.id,
-                            'check_in': line.checkin,
-                            'check_out': line.checkout,
-                            'room_id': line.room_id.id,
-                            'name': _('Website Booking'),
-                            'rate': line.price_unit,
-                            'discount_amount': 0.0,
-                            'guests': line.guests or 1,
-                            'email': order.partner_id.email,
-                            'phone': order.partner_id.phone,
-                            'special_requests': line.special_requests,
-                            'pricelist_id': pricelist.id if pricelist else None,
-                        }
-                        booking = Book.create(vals)
-                        booking.sudo().action_confirm()
-                        _logger.info('Successfully created booking for order %s line %s', order.id, line.id)
-                    except Exception as e:
-                        _logger.exception(
-                            'Failed to create booking for order %s line %s: %s',
-                            order.id, line.id, e
-                        )
-        return res
